@@ -21,6 +21,8 @@
 
 __all__ = ["command_wrapper", "close_command_tasks", "DEFAULT_DORMANT_TIME"]
 
+# TODO: SSW-3348 Refactor to eliminate the decorator and avoid use of setattr.
+
 import asyncio
 import functools
 import logging

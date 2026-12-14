@@ -36,6 +36,7 @@ from astropy.time import Time
 from lsst.ts import eas, salobj, utils
 from lsst.ts.xml.enums.EAS import ControlFeature
 from lsst.ts.xml.enums.HVAC import DeviceId
+from lsst.ts.xml.enums.MTDome import EnabledState
 
 STD_TIMEOUT = 60
 STD_SLEEP = 5
@@ -758,6 +759,7 @@ class CscTestCase(salobj.BaseCscTestCase, unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(self.csc.monitor_start_event.wait(), timeout=STD_TIMEOUT)
 
                 await self.mtdome.evt_summaryState.set_write(summaryState=salobj.State.ENABLED)
+                await self.mtdome.evt_louversEnabled.set_write(state=EnabledState.ENABLED)
                 await self.mtdome.tel_azimuth.set_write(positionActual=0.0)
                 await self.mtdome.tel_louvers.set_write(
                     positionActual=louver_positions,
