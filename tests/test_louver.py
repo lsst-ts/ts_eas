@@ -158,6 +158,7 @@ class FakeDomeLouverCommand:
 class FakeDomeRemote:
     def __init__(self) -> None:
         self.evt_summaryState = FakeEvtSummaryState()
+        self.evt_louversEnabled = FakeEvtSummaryState()  # get() returns None
         self.salinfo = SimpleNamespace(name="MTDome", index=None)
         self.cmd_setLouvers = FakeDomeLouverCommand()
 
@@ -254,6 +255,7 @@ class TestLouverModel(unittest.IsolatedAsyncioTestCase):
             wind_interval=60.0,
             anemometer_interval=15.0,
             nighttime_adjustment_interval=15.0,
+            minimum_position=10.0,
             features_to_disable=[],
         )
 
@@ -329,6 +331,62 @@ class TestLouverModel(unittest.IsolatedAsyncioTestCase):
             self.model.select_mode(-10.0),
             LouverControlMode.NIGHTTIME_LOUVER_CONTROL,
         )
+
+    async def test_nighttime_continues_after_eas_throttles_the_louvers(self) -> None:
+        """EAS stepping the louvers down does not end nighttime control.
+
+        Once every louver is below the dome-open threshold the dome model
+        reports the louvers closed, but EAS put them there itself and the
+        observer still has them open, so EAS must stay in control to reopen
+        them when the inside wind drops.
+        """
+        self.start_nighttime_control([40.0] * 34)
+        self.dome_model.louvers_open_time = None  # all below the threshold
+        self.model.record_command([10.0] * 34)
+        self.declare_observer_command([10.0] * 34)  # MTDome echoes EAS
+
+        self.assertIs(
+            self.model.select_mode(-10.0),
+            LouverControlMode.NIGHTTIME_LOUVER_CONTROL,
+        )
+
+    async def test_louver_settling_below_the_minimum_stays_under_control(self) -> None:
+        """A louver EAS sent to the minimum may settle slightly below it.
+
+        Only the reported command says who moved a louver; its measured
+        position does not, so a louver resting at 9.6 after EAS commanded the
+        minimum of 10 keeps nighttime control running, and is stepped open
+        again when the inside wind drops.
+        """
+        c1 = find_louver("C1").index
+        self.start_nighttime_control([40.0] * 34)
+        self.dome_model.louvers_open_time = None  # all below the threshold
+        self.model.record_command([10.0] * 34)
+        self.declare_observer_command([10.0] * 34)
+        assert self.dome_model.louvers_telemetry is not None
+        self.dome_model.louvers_telemetry.positionActual = [9.6] * 34
+
+        self.assertIs(
+            self.model.select_mode(-10.0),
+            LouverControlMode.NIGHTTIME_LOUVER_CONTROL,
+        )
+        self.weather_model.indoor_windspeed = 1.0  # too still: open again
+        self.assertEqual((await self.balance_once())[c1], 35.0)
+
+    async def test_observer_shutting_throttled_louvers_ends_nighttime(self) -> None:
+        """The observer can end nighttime control after EAS throttles it.
+
+        EAS has stepped every louver down to the minimum. The observer shuts
+        them all, which differs from anything EAS would command, so EAS
+        recognizes it and leaves the louvers to the observer.
+        """
+        self.start_nighttime_control([40.0] * 34)
+        self.dome_model.louvers_open_time = None  # all below the threshold
+        self.model.record_command([10.0] * 34)
+
+        self.declare_observer_command([FULLY_CLOSED] * 34)
+
+        self.assertIs(self.model.select_mode(-10.0), LouverControlMode.IDLE)
 
     async def test_louvers_grouped_by_relative_wind_direction(self) -> None:
         """Louvers within 90 degrees of the wind direction are upwind.
@@ -414,17 +472,17 @@ class TestLouverModel(unittest.IsolatedAsyncioTestCase):
 
         Closing starts with the louvers facing into the wind, since those are
         what is driving the inside windspeed up. A louver with less than one
-        interval of travel simply clamps shut, and the downwind group is left
-        at the observer's command.
+        interval of travel above ``minimum_position`` stops there, and the
+        downwind group is left at the observer's command.
         """
-        observer_command = [40.0, 5.0, 60.0] + [10.0] * 31
+        observer_command = [40.0, 15.0, 60.0] + [10.0] * 31
         self.model.louver_observer_command = observer_command
         self.model.enter_mode(LouverControlMode.NIGHTTIME_LOUVER_CONTROL)
         upwind = [True, True, False] + [False] * 31
 
         targets = self.model.louver_targets(inside_windspeed=3.0, upwind=upwind)
 
-        self.assertEqual(targets[:3], [30.0, 0.0, 60.0])
+        self.assertEqual(targets[:3], [30.0, 10.0, 60.0])
 
     async def test_above_threshold_trims_downwind_only_when_upwind_cannot_close(self) -> None:
         """The downwind louvers close only when the upwind ones cannot.
@@ -441,6 +499,38 @@ class TestLouverModel(unittest.IsolatedAsyncioTestCase):
         targets = self.model.louver_targets(inside_windspeed=3.0, upwind=upwind)
 
         self.assertEqual(targets[:3], [FULLY_CLOSED, FULLY_CLOSED, 35.0])
+
+    async def test_eas_never_steps_a_louver_below_the_minimum(self) -> None:
+        """EAS stops closing a louver at ``minimum_position``.
+
+        EAS never commands a louver it controls fully shut, so a louver
+        commanded to 0 is always the observer's doing, and an observer
+        shutting the louvers is always distinguishable from EAS throttling.
+        """
+        observer_command = [FULLY_CLOSED, 15.0] + [FULLY_CLOSED] * 32
+        self.model.louver_observer_command = observer_command
+        self.model.enter_mode(LouverControlMode.NIGHTTIME_LOUVER_CONTROL)
+        upwind = [False] * 34
+
+        targets = self.model.louver_targets(inside_windspeed=3.0, upwind=upwind)
+
+        self.assertEqual(targets[1], 10.0)
+
+    async def test_nighttime_leaves_louvers_below_the_minimum_alone(self) -> None:
+        """A louver the observer left almost closed takes no part at night.
+
+        Positions between 0 and ``minimum_position`` make the motor stick, so
+        EAS does not move a louver from one; it stays where the observer put
+        it while the louver beside it is stepped open.
+        """
+        observer_command = [5.0, 40.0] + [FULLY_CLOSED] * 32
+        self.model.louver_observer_command = observer_command
+        self.model.enter_mode(LouverControlMode.NIGHTTIME_LOUVER_CONTROL)
+        upwind = [False] * 34
+
+        targets = self.model.louver_targets(inside_windspeed=1.0, upwind=upwind)
+
+        self.assertEqual(targets[:2], [5.0, 65.0])
 
     async def test_entering_nighttime_seeds_louver_targets(self) -> None:
         """Each louver's target starts at the position the observer commanded.
@@ -667,24 +757,25 @@ class TestLouverModel(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(targets[0], 50.0, "upwind now takes the increment")
         self.assertEqual(targets[1], 100.0, "downwind is already fully open")
 
-    async def test_upwind_stepped_shut_hands_over_to_downwind(self) -> None:
-        """Once the upwind louvers are shut the downwind ones start closing.
+    async def test_upwind_stepped_to_minimum_hands_over_to_downwind(self) -> None:
+        """Once the upwind louvers reach the minimum the downwind ones close.
 
         This branch is only reachable because the targets accumulate: a louver
-        the observer opened has to be stepped down to zero before the downwind
-        group is asked to close, and a single pass could never get it there.
+        the observer opened has to be stepped down to the minimum before the
+        downwind group is asked to close, and a single pass could never get it
+        there.
         """
-        observer_command = [20.0, 60.0] + [0.0] * 32
+        observer_command = [30.0, 60.0] + [0.0] * 32
         self.model.louver_observer_command = observer_command
         self.model.enter_mode(LouverControlMode.NIGHTTIME_LOUVER_CONTROL)
         upwind = [True, False] + [False] * 32
 
-        self.assertEqual(self.step(3.0, upwind)[0], 10.0, "upwind closes by its interval")
-        self.assertEqual(self.step(3.0, upwind)[0], 0.0, "and again, down to shut")
+        self.assertEqual(self.step(3.0, upwind)[0], 20.0, "upwind closes by its interval")
+        self.assertEqual(self.step(3.0, upwind)[0], 10.0, "and again, down to the minimum")
 
         targets = self.step(3.0, upwind)
 
-        self.assertEqual(targets[0], 0.0, "upwind has nothing left to close")
+        self.assertEqual(targets[0], 10.0, "upwind has nothing left to close")
         self.assertEqual(targets[1], 35.0, "so the downwind group closes instead")
 
     def start_nighttime_control(self, observer_command: list[float]) -> None:
@@ -737,12 +828,12 @@ class TestLouverModel(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(position[d1], 55.0, "newly opened D1 joins nighttime control")
         self.assertEqual(position[f1], DO_NOT_MOVE, "shut F1 is left alone")
 
-    async def test_louver_eas_walks_shut_stays_under_control(self) -> None:
-        """A louver EAS itself stepped shut is not mistaken for an observer's.
+    async def test_louver_eas_walks_down_stays_under_control(self) -> None:
+        """A louver EAS itself stepped down is not mistaken for an observer's.
 
         The observer shutting a louver takes it out of nighttime control, but
-        EAS's own command echoed back as 0 must not, or the louver could never
-        reopen when the wind drops.
+        EAS's own command echoed back must not, or the louver could never
+        reopen when the wind drops. EAS stops at the minimum, never at 0.
         """
         c1 = find_louver("C1").index
         command = [DO_NOT_MOVE] * 34
@@ -751,10 +842,10 @@ class TestLouverModel(unittest.IsolatedAsyncioTestCase):
 
         self.weather_model.indoor_windspeed = 3.0  # too windy: close
         self.assertEqual((await self.balance_once())[c1], 15.0)
-        self.assertEqual((await self.balance_once())[c1], FULLY_CLOSED)
+        self.assertEqual((await self.balance_once())[c1], 10.0)
 
         self.weather_model.indoor_windspeed = 1.0  # too still: open again
-        self.assertEqual((await self.balance_once())[c1], 25.0)
+        self.assertEqual((await self.balance_once())[c1], 35.0)
 
     async def test_no_command_once_the_louvers_run_out_of_travel(self) -> None:
         """Fully open and still too still is a normal state, not a fault.
@@ -910,6 +1001,40 @@ class TestLouverModel(unittest.IsolatedAsyncioTestCase):
         position = self.fake_remote.cmd_setLouvers.calls[-1]["position"]
         self.assertEqual(position[f1_index], 50.0)
 
+    async def test_adjust_louvers_never_sends_a_position_below_the_minimum(self) -> None:
+        """Daytime control leaves a louver the observer set almost closed.
+
+        Positions between 0 and ``minimum_position`` make the motor stick, so
+        EAS never sends one, even to restore the observer's own command.
+        """
+        sun_az = 73.0
+        c1 = find_louver("C1").index
+        self.model.dome_azimuth = (sun_az + 180.0) % 360.0
+        command = [80.0] * 34
+        command[c1] = 5.0
+        self.declare_observer_command(command)
+        assert self.dome_model.louvers_telemetry is not None
+        self.dome_model.louvers_telemetry.positionActual[c1] = 8.0
+        self.fake_remote.evt_summaryState.set_state(salobj.State.ENABLED)
+
+        await self.model.adjust_louvers(sun_az)
+        await spin_until(lambda: bool(self.fake_remote.cmd_setLouvers.calls))
+
+        position = self.fake_remote.cmd_setLouvers.calls[-1]["position"]
+        self.assertEqual(position[c1], DO_NOT_MOVE)
+
+    async def test_leaving_daytime_never_sends_a_position_below_the_minimum(self) -> None:
+        """Releasing the daytime caps leaves an almost-closed louver alone."""
+        self.model.louver_observer_command = [5.0] + [80.0] * 33
+        self.fake_remote.evt_summaryState.set_state(salobj.State.ENABLED)
+
+        await self.model.exit_mode(LouverControlMode.DAYTIME_LOUVER_CONTROL, LouverControlMode.IDLE)
+        await spin_until(lambda: bool(self.fake_remote.cmd_setLouvers.calls))
+
+        position = self.fake_remote.cmd_setLouvers.calls[-1]["position"]
+        self.assertEqual(position[0], DO_NOT_MOVE)
+        self.assertEqual(position[1], 80.0)
+
     async def test_adjust_louvers_recaps_louver_observer_reopens_in_sun(self) -> None:
         """A capped louver the observer reopens in the sun is capped again."""
         sun_az = 73.0
@@ -1025,10 +1150,9 @@ class TestLouverModel(unittest.IsolatedAsyncioTestCase):
         self.fake_remote.evt_summaryState.set_state(salobj.State.ENABLED)
 
         await self.model.adjust_louvers(90.0)
-        await spin_until(lambda: bool(self.fake_remote.cmd_setLouvers.calls))
+        await asyncio.sleep(0.1)
 
-        position = self.fake_remote.cmd_setLouvers.calls[-1]["position"]
-        self.assertTrue(all(p == -1.0 for p in position))
+        self.assertEqual(self.fake_remote.cmd_setLouvers.calls, [])
 
     async def test_adjust_louvers_reopens_after_leaving_sun(self) -> None:
         """A louver re-opens to the observer command after leaving the sun.
@@ -1110,6 +1234,7 @@ class TestLouverModel(unittest.IsolatedAsyncioTestCase):
         self.model.mode = LouverControlMode.DAYTIME_LOUVER_CONTROL
         self.model.louver_observer_command = [80.0] * 34
         self.model.expected_commanded = [50.0] * 34
+        self.fake_remote.evt_summaryState.set_state(salobj.State.ENABLED)
 
         with mock.patch("lsst.ts.eas.louver_model.get_sun", return_value=make_sun_mock(-10.0)):
             await self.model.update_louvers()
@@ -1182,20 +1307,23 @@ class TestLouverModel(unittest.IsolatedAsyncioTestCase):
     async def test_observer_commands_between_night_and_day_are_kept(self) -> None:
         """An observer command while EAS is idle becomes the standing command.
 
-        Nighttime control drops to IDLE when the louvers stop venting. The
-        observer then moves C1 to 30, and daytime control takes 30, not the
-        nighttime target or the earlier command, as the observer's request.
+        Nighttime control drops to IDLE when the observer shuts every louver.
+        The observer then reopens A1 to 80 and C1 to 30, and daytime control
+        takes 30, not the nighttime target or the earlier command, as the
+        observer's request.
         """
         a1, c1 = self.set_up_night_walk()
         await self.balance_once()
 
+        assert self.dome_model.louvers_telemetry is not None
+        command = list(self.dome_model.louvers_telemetry.positionCommanded)
+        command[a1] = command[c1] = FULLY_CLOSED
+        self.declare_observer_command(command)
         with mock.patch("lsst.ts.eas.louver_model.get_sun", return_value=make_sun_mock(-10.0)):
             await self.model.update_louvers()
         self.assertIs(self.model.mode, LouverControlMode.IDLE)
 
-        assert self.dome_model.louvers_telemetry is not None
-        command = list(self.dome_model.louvers_telemetry.positionCommanded)
-        command[c1] = 30.0
+        command[a1], command[c1] = 80.0, 30.0
         self.declare_observer_command(command)
 
         calls = self.fake_remote.cmd_setLouvers.calls

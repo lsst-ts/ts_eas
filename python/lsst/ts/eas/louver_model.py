@@ -34,6 +34,7 @@ from astropy.coordinates import AltAz, get_sun
 from astropy.time import Time
 
 from lsst.ts import salobj, utils
+from lsst.ts.xml.enums.MTDome import EnabledState
 
 try:
     from lsst.ts.xml.tables.mtdome import LouverTable
@@ -74,6 +75,32 @@ FULLY_OPEN = 100.0
 
 # Value that tells MTDome to leave a louver where it is.
 DO_NOT_MOVE = -1.0
+
+
+def merge_louver_commands(unsent: list[dict[str, Any]], new: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the setLouvers call to send in place of an unsent one and a new
+    one: the new position for each louver, or the unsent one's where the new
+    call has `DO_NOT_MOVE`.
+
+    Parameters
+    ----------
+    unsent : `list` [`dict` [`str`, `Any`]]
+        The unsent setLouvers call.
+    new : `list` [`dict` [`str`, `Any`]]
+        The new setLouvers call.
+
+    Returns
+    -------
+    `list` [`dict` [`str`, `Any`]]
+        The setLouvers call to send.
+    """
+    (unsent_kwargs,) = unsent
+    (new_kwargs,) = new
+    position = [
+        old if value == DO_NOT_MOVE else value
+        for old, value in zip(unsent_kwargs["position"], new_kwargs["position"])
+    ]
+    return [{**new_kwargs, "position": position}]
 
 
 class LouverControlMode(enum.Enum):
@@ -153,6 +180,10 @@ class LouverModel:
     nighttime_adjustment_interval : `float`
         Time (seconds) between nighttime louver adjustments. Also the control
         loop cadence while nighttime control is active.
+    minimum_position : `float`
+        Lowest percent-open position, other than 0 (closed), that EAS ever
+        commands. Commanding a louver almost closed makes its motor stick, so
+        EAS never sends a position between 0 and this value.
     features_to_disable : `list` [`str`]
         List of feature names to disable. If ``"day_louvers"`` is present,
         louvers are not adjusted during the day. If ``"night_louvers"`` is
@@ -181,6 +212,7 @@ class LouverModel:
         wind_interval: float,
         anemometer_interval: float,
         nighttime_adjustment_interval: float,
+        minimum_position: float,
         features_to_disable: list[str],
         allow_send: Callable[[], bool] | None = None,
     ) -> None:
@@ -226,6 +258,9 @@ class LouverModel:
         self.wind_interval: float = wind_interval
         self.anemometer_interval: float = anemometer_interval
         self.nighttime_adjustment_interval: float = nighttime_adjustment_interval
+
+        # Lowest position (percent open), other than closed, EAS commands.
+        self.minimum_position: float = minimum_position
 
         # Per louver, the position the observer last commanded. MTDome's
         # positionCommanded can't be used for this, since it also reflects
@@ -307,6 +342,15 @@ properties:
     description: Time (s) between nighttime louver adjustments.
     type: number
     default: 15.0
+  minimum_position:
+    description: >-
+      Lowest percent-open position, other than 0 (closed), that EAS ever
+      commands. Commanding a louver almost closed makes its motor stick, so
+      EAS never sends a position between 0 and this value.
+    type: number
+    default: 10.0
+    minimum: 0.0
+    maximum: 100.0
 required:
   - louver_sun_angle
   - louver_exposed_command
@@ -363,7 +407,7 @@ additionalProperties: false
         if previous_azimuth is None or abs(new_azimuth - previous_azimuth) > AZIMUTH_CHANGE_THRESHOLD:
             self.update_requested.set()
 
-    @command_wrapper(remote_attr="dome_remote", command_attr="cmd_setLouvers")
+    @command_wrapper(remote_attr="dome_remote", command_attr="cmd_setLouvers", merge=merge_louver_commands)
     async def set_louvers(self, position: list[float]) -> dict[str, Any] | None:
         """Send a setLouvers command to the MTDome CSC.
 
@@ -422,6 +466,14 @@ additionalProperties: false
         # The sun is down.
         if "night_louvers" in self.features_to_disable:
             return LouverControlMode.IDLE
+        # Once running, nighttime control continues until the observer has
+        # closed all the louvers, or until sunrise (handled above). If EAS
+        # itself steps every louver down below the dome-open threshold, that
+        # must not end automatic control, so the vent delay only gates entry.
+        if self.mode is LouverControlMode.NIGHTTIME_LOUVER_CONTROL and any(
+            position > FULLY_CLOSED for position in self.latest_observer_command()
+        ):
+            return LouverControlMode.NIGHTTIME_LOUVER_CONTROL
         if self.vent_delay_elapsed():
             return LouverControlMode.NIGHTTIME_LOUVER_CONTROL
 
@@ -457,8 +509,12 @@ additionalProperties: false
             # No change because windspeed is within deadband.
             return list(targets)
 
-        downwind = [index for index, is_up in enumerate(upwind) if not is_up and opened[index]]
-        upwind_group = [index for index, is_up in enumerate(upwind) if is_up and opened[index]]
+        # A louver the observer left almost closed is not moved.
+        movable = [
+            is_open and targets[index] >= self.minimum_position for index, is_open in enumerate(opened)
+        ]
+        downwind = [index for index, is_up in enumerate(upwind) if not is_up and movable[index]]
+        upwind_group = [index for index, is_up in enumerate(upwind) if is_up and movable[index]]
 
         # The two groups are alternatives, never both: adjust the preferred
         # group if that is possible, and only if it is not, adjust the other.
@@ -474,7 +530,8 @@ additionalProperties: false
         else:
             # Too windy: shut the wind out, from the upwind louvers if any of
             # them can close further, and from the downwind ones if none can.
-            if any(targets[index] > FULLY_CLOSED for index in upwind_group):
+            # EAS closes no louver below `minimum_position`.
+            if any(targets[index] > self.minimum_position for index in upwind_group):
                 trim = {index: -self.upwind_interval for index in upwind_group}
             else:
                 trim = {index: -self.downwind_interval for index in downwind}
@@ -483,7 +540,7 @@ additionalProperties: false
         # through verbatim, so the -1 of a louver under no command survives
         # rather than being clamped up to 0.
         return [
-            min(FULLY_OPEN, max(FULLY_CLOSED, position + trim[index])) if index in trim else position
+            min(FULLY_OPEN, max(self.minimum_position, position + trim[index])) if index in trim else position
             for index, position in enumerate(targets)
         ]
 
@@ -524,6 +581,30 @@ additionalProperties: false
             min((wind_direction - azimuth) % CIRCLE, (azimuth - wind_direction) % CIRCLE) <= UPWIND_ANGLE
             for azimuth in louver_azimuth
         ]
+
+    def latest_observer_command(self) -> list[float]:
+        """Return the observer's latest command for each louver.
+
+        This is `louver_observer_command` updated with any louver commands
+        the observer has sent since EAS last commanded (see
+        `observer_commands`). Because EAS never steps a louver below
+        `minimum_position`, a louver reported as commanded to 0 was shut by
+        the observer.
+
+        Returns
+        -------
+        `list` [`float`]
+            Latest observer-commanded position per louver. Empty if the
+            observer's command, or what EAS last commanded, is not known.
+        """
+        if self.louver_observer_command is None or self.expected_commanded is None:
+            return []
+
+        command = list(self.louver_observer_command)
+        for index, commanded in self.observer_commands(expected=self.expected_commanded).items():
+            command[index] = commanded
+
+        return command
 
     def vent_delay_elapsed(self) -> bool:
         """Return whether the louvers have been open long enough to vent.
@@ -622,13 +703,15 @@ additionalProperties: false
         if next_mode is not LouverControlMode.NIGHTTIME_LOUVER_CONTROL:
             opened = self.observer_opened
             assert opened is not None
-            command = [
-                position if is_open else DO_NOT_MOVE
-                for position, is_open in zip(self.louver_observer_command, opened)
-            ]
-            await self.set_louvers(command)
-            self.record_command(command)
+            await self.command_louvers(
+                [
+                    position if is_open else DO_NOT_MOVE
+                    for position, is_open in zip(self.louver_observer_command, opened)
+                ]
+            )
 
+    # TODO: SSW-3314 Once MTDome reports parked louvers, use that in place of
+    # this inference of observer commands.
     def observer_commands(self, expected: list[float]) -> dict[int, float]:
         """Return the louvers the observer has commanded, and their positions.
 
@@ -665,6 +748,30 @@ additionalProperties: false
             if abs(commanded - eas_value) > LOUVER_POSITION_TOLERANCE
         }
 
+    def permitted_command(self, command: list[float]) -> list[float]:
+        """Return ``command`` with every position between 0 and
+        `minimum_position` replaced by `DO_NOT_MOVE`.
+
+        Commanding a louver almost closed makes its motor stick, so EAS only
+        ever sends 0 (closed), `DO_NOT_MOVE`, or a position of at least
+        `minimum_position`. A louver the observer left almost closed is left
+        where it is.
+
+        Parameters
+        ----------
+        command : `list` [`float`]
+            Position per louver, or `DO_NOT_MOVE`.
+
+        Returns
+        -------
+        `list` [`float`]
+            ``command`` with the positions EAS must not send replaced.
+        """
+        return [
+            DO_NOT_MOVE if FULLY_CLOSED < position < self.minimum_position else position
+            for position in command
+        ]
+
     def record_command(self, command: list[float]) -> None:
         """Update `expected_commanded` for a command EAS is sending.
 
@@ -682,6 +789,36 @@ additionalProperties: false
         if previous is None:
             previous = list(command)
         self.expected_commanded = [old if new == DO_NOT_MOVE else new for old, new in zip(previous, command)]
+
+    async def command_louvers(self, position: list[float]) -> None:
+        """Send a louver command and record it in `expected_commanded`.
+
+        Every setLouvers command EAS sends goes through here. Positions
+        between 0 and `minimum_position` are sent as `DO_NOT_MOVE` (see
+        `permitted_command`), and a command that moves no louver is not sent.
+
+        A louver left out this way is expected to stay at the position MTDome
+        reports, so that the next pass doesn't take that position for an
+        observer command.
+
+        Parameters
+        ----------
+        position : `list` [`float`]
+            Position per louver, or `DO_NOT_MOVE`.
+        """
+        command = self.permitted_command(position)
+
+        louvers_telemetry = self.dome_model.louvers_telemetry
+        if self.expected_commanded is not None and louvers_telemetry is not None:
+            for index, (requested, permitted) in enumerate(zip(position, command)):
+                if requested != permitted:
+                    self.expected_commanded[index] = louvers_telemetry.positionCommanded[index]
+
+        if all(value == DO_NOT_MOVE for value in command):
+            return
+
+        self.record_command(command)
+        await self.set_louvers(position=command)
 
     async def adjust_louvers(self, sun_azimuth: float) -> None:
         """Command the louvers' positions, capping louvers that face the sun.
@@ -728,10 +865,8 @@ additionalProperties: false
             )
             for base, is_open, sd in zip(self.louver_observer_command, opened, sun_distance)
         ]
-
         # Avoid excessive setLouver commands. Only command louvers whose
-        # measured position differs from the target, and send nothing if
-        # there are none.
+        # measured position differs from the target.
         if self.expected_commanded is not None:
             position_actual = louvers_telemetry.positionActual[: len(LouverTable)]
             louver_command = [
@@ -742,18 +877,25 @@ additionalProperties: false
                 )
                 for command, actual in zip(louver_command, position_actual)
             ]
-            if all(command == DO_NOT_MOVE for command in louver_command):
-                return
 
-        self.record_command(louver_command)
-        await self.set_louvers(position=louver_command)
+        await self.command_louvers(louver_command)
 
     async def update_louvers(self) -> None:
         """Run one pass of louver control.
 
         Select the mode that applies to current conditions, handle any mode
         change, and apply the setpoints belonging to the selected mode.
+        Skipped while MTDome or its louver drives are not ENABLED.
         """
+
+        # Do not update louvers when MTDome or its louvers are not ENABLED.
+        summary_state = self.dome_remote.evt_summaryState.get()
+        if summary_state is None or summary_state.summaryState != salobj.State.ENABLED:
+            return
+        louvers_enabled = self.dome_remote.evt_louversEnabled.get()
+        if louvers_enabled is not None and louvers_enabled.state != EnabledState.ENABLED:
+            return
+
         sun_altitude, sun_azimuth = self.get_sun_altaz()
 
         new_mode = self.select_mode(sun_altitude)
@@ -834,11 +976,10 @@ additionalProperties: false
             # conditions -- which is a normal state, not a fault.
             return
 
-        self.expected_commanded = targets
         # Louvers not being moved are sent DO_NOT_MOVE, so EAS never
         # overwrites a position the observer has just commanded.
         command = [target if index in adjusted else DO_NOT_MOVE for index, target in enumerate(targets)]
-        await self.set_louvers(position=command)
+        await self.command_louvers(command)
 
     async def monitor(self) -> None:
         """Adjust louvers according to the selected control mode.

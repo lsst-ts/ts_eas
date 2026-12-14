@@ -128,7 +128,7 @@ class EasCsc(salobj.ConfigurableCsc):
         self.dome_remote = salobj.Remote(
             domain=self.domain,
             name="MTDome",
-            include=["apertureShutter", "azimuth", "louvers", "summaryState"],
+            include=["apertureShutter", "azimuth", "louvers", "louversEnabled", "summaryState"],
         )
         self.ess_ts1_remote = salobj.Remote(
             domain=self.domain,

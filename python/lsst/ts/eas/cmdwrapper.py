@@ -21,7 +21,10 @@
 
 __all__ = ["command_wrapper", "close_command_tasks", "DEFAULT_DORMANT_TIME"]
 
+# TODO: SSW-3348 Refactor to eliminate the decorator and avoid use of setattr.
+
 import asyncio
+import dataclasses
 import functools
 import logging
 from typing import Any, Callable, Coroutine
@@ -30,9 +33,26 @@ from lsst.ts import salobj
 from lsst.ts.utils import current_tai
 
 ExceptionCallback = Callable[[Exception], None]
+MergeFunction = Callable[[list[dict[str, Any]], list[dict[str, Any]]], list[dict[str, Any]]]
 
 DEFAULT_DORMANT_TIME = 60.0
 TASK_ATTR_REGISTRY = "_command_wrapper_task_attrs"
+
+
+@dataclasses.dataclass
+class _CommandRequest:
+    """The command calls a task is to make.
+
+    Attributes
+    ----------
+    kwargs_list : `list` [`dict` [`str`, `Any`]]
+        Keyword arguments for each command call.
+    sent : `bool`
+        True once the task has started sending the calls.
+    """
+
+    kwargs_list: list[dict[str, Any]]
+    sent: bool = False
 
 
 def _command_label(remote: salobj.Remote, command: salobj.topics.RemoteCommand) -> str:
@@ -91,7 +111,7 @@ async def _run_command(
     log: logging.Logger,
     remote: salobj.Remote,
     command: salobj.topics.RemoteCommand,
-    kwargs_list: list[dict[str, Any]],
+    request: _CommandRequest,
     timeout: float | None,
     command_timeout: float,
     dormant_time: float,
@@ -109,8 +129,8 @@ async def _run_command(
         Remote whose summary state gates command issuance.
     command : `~salobj.topics.RemoteCommand`
         Command to invoke once the remote is ENABLED.
-    kwargs_list : `list` [`dict` [`str`, `Any`]]
-        Sequence of keyword argument mappings for each command call.
+    request : `_CommandRequest`
+        The command calls to make. Marked as sent just before the first call.
     timeout : `float` | `None`
         Maximum time (seconds) to wait for ENABLED, or None to wait
         indefinitely.
@@ -136,7 +156,8 @@ async def _run_command(
             while deadline is None or deadline > current_tai():
                 summary_state = remote.evt_summaryState.get()
                 if summary_state is not None and summary_state.summaryState == salobj.State.ENABLED:
-                    for kwargs in kwargs_list:
+                    request.sent = True
+                    for kwargs in request.kwargs_list:
                         await command.set_start(timeout=command_timeout, **kwargs)
                     return
                 await asyncio.sleep(dormant_time)
@@ -146,6 +167,8 @@ async def _run_command(
     except asyncio.CancelledError as e:
         if e.args and e.args[0] == "superseded":
             log.warning(f"Prior call to {label} was superseded.")
+        elif e.args and e.args[0] == "merged":
+            log.info(f"Unsent call to {label} was merged into the next one.")
         raise
     except Exception as e:
         log.warning(
@@ -195,6 +218,7 @@ def command_wrapper(
     dormant_time: float = DEFAULT_DORMANT_TIME,
     allow_send_attr: str = "allow_send",
     exception_callback_attr: str = "command_exception_callback",
+    merge: MergeFunction | None = None,
 ) -> Callable[[Callable[..., Coroutine[Any, Any, Any]]], Callable[..., Coroutine[Any, Any, None]]]:
     """Decorate an async method to issue a command when the CSC is ENABLED.
 
@@ -216,6 +240,10 @@ def command_wrapper(
         whether the command should be blocked (because EAS is not ENABLED).
     exception_callback_attr : `str`
         Attribute name on the instance containing an exception callback.
+    merge : `MergeFunction` | `None`
+        Combines the calls of an earlier, unsent call with those of the new
+        one, for a command such as setLouvers that can leave things out. If
+        None, the unsent call is dropped.
 
     Returns
     -------
@@ -237,6 +265,7 @@ def command_wrapper(
             Wrapped async method that schedules the command task.
         """
         task_attr = f"_{func.__name__}_command_task"
+        request_attr = f"_{func.__name__}_command_request"
 
         @functools.wraps(func)
         async def wrapped(self: Any, *args: Any, **kwargs: Any) -> None:
@@ -263,12 +292,28 @@ def command_wrapper(
             send_lock = _get_remote_lock(self, remote_attr)
 
             old_task = getattr(self, task_attr, None)
+            old_request: _CommandRequest | None = getattr(self, request_attr, None)
+            # The new call takes the place of an earlier one still running.
+            # If that one hasn't sent anything yet, `merge` folds it in.
+            reason = "superseded"
+            if (
+                merge is not None
+                and old_task
+                and not old_task.done()
+                and old_request is not None
+                and not old_request.sent
+            ):
+                kwargs_list = merge(old_request.kwargs_list, kwargs_list)
+                reason = "merged"
+
+            request = _CommandRequest(kwargs_list=kwargs_list)
+            setattr(self, request_attr, request)
             new_task = asyncio.create_task(
                 _run_command(
                     log=log,
                     remote=remote,
                     command=command,
-                    kwargs_list=kwargs_list,
+                    request=request,
                     timeout=timeout,
                     command_timeout=command_timeout,
                     dormant_time=dormant_time,
@@ -289,16 +334,16 @@ def command_wrapper(
                 registry.append(task_attr)
 
             if old_task and not old_task.done():
-                old_task.cancel("superseded")
+                old_task.cancel(reason)
                 try:
                     await old_task
                 except asyncio.CancelledError as e:
-                    # If the exception contains "superseded", then it was
+                    # If the exception contains `reason`, then it was
                     # cancelled by the call above and the exception should
                     # not be propagated. If not, it was cancelled by some
                     # other mechanism and the exception must be propagated
                     # upward.
-                    if e.args and e.args[0] == "superseded":
+                    if e.args and e.args[0] == reason:
                         pass
                     else:
                         raise
