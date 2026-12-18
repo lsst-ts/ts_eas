@@ -8,6 +8,15 @@ Version History
 
 .. towncrier release notes start
 
+v0.18.2 (2026-12-18)
+====================
+
+Bug Fixes
+---------
+
+- Kept nighttime louver control running when EAS throttles the louvers below the dome-open threshold, and added ``minimum_position`` so that EAS never commands a louver to a position between closed and this minimum. (`SSW-3327 <https://rubinobs.atlassian.net//browse/SSW-3327>`_)
+
+
 v0.18.1 (2026-11-23)
 ====================
 
