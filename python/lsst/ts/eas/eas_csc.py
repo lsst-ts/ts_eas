@@ -128,7 +128,7 @@ class EasCsc(salobj.ConfigurableCsc):
         self.dome_remote = salobj.Remote(
             domain=self.domain,
             name="MTDome",
-            include=["apertureShutter", "azimuth", "louvers", "summaryState"],
+            include=["apertureShutter", "azimuth", "louvers", "louversEnabled", "summaryState"],
         )
         self.ess_ts1_remote = salobj.Remote(
             domain=self.domain,
@@ -227,8 +227,6 @@ class EasCsc(salobj.ConfigurableCsc):
     async def close_tasks(self) -> None:
         """Stop active tasks."""
         await self.shutdown_health_monitor()
-        if self.louver_model is not None:
-            await self.louver_model.close()
         if self.hvac_model is not None:
             await self.hvac_model.close()
         if self.tma_model is not None:
