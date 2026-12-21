@@ -749,7 +749,8 @@ additionalProperties: false
             for index, (commanded, eas_value) in enumerate(
                 zip(louvers_telemetry.positionCommanded[: len(LouverTable)], expected)
             )
-            if abs(commanded - eas_value) > LOUVER_POSITION_TOLERANCE
+            if commanded != DO_NOT_MOVE
+            and (eas_value == DO_NOT_MOVE or abs(commanded - eas_value) > LOUVER_POSITION_TOLERANCE)
         }
 
     def permitted_command(self, command: list[float]) -> list[float]:
@@ -854,6 +855,7 @@ additionalProperties: false
         else:
             for i, commanded in self.observer_commands(expected=self.expected_commanded).items():
                 self.louver_observer_command[i] = commanded
+                self.expected_commanded[i] = commanded
 
         louver_azimuth = [(self.dome_azimuth + louver.azimuth) % CIRCLE for louver in LouverTable]
         sun_distance = [
