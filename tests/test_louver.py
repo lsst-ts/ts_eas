@@ -160,12 +160,24 @@ class FakeDomeLouverCommand:
                 )
 
 
+class FakeDomeCloseLouversCommand:
+    """MTDome closeLouvers: the observer commands every louver to 0."""
+
+    def __init__(self, set_louvers: FakeDomeLouverCommand) -> None:
+        self.set_louvers = set_louvers
+
+    async def start(self, **kwargs: Any) -> None:
+        self.set_louvers.observer_command = [FULLY_CLOSED] * len(LouverTable)
+        self.set_louvers.echo(self.set_louvers.observer_command)
+
+
 class FakeDomeRemote:
     def __init__(self) -> None:
         self.evt_summaryState = FakeEvtSummaryState()
         self.evt_louversEnabled = FakeEvtSummaryState()  # get() returns None
         self.salinfo = SimpleNamespace(name="MTDome", index=None)
         self.cmd_setLouvers = FakeDomeLouverCommand()
+        self.cmd_closeLouvers = FakeDomeCloseLouversCommand(self.cmd_setLouvers)
 
 
 class FakeDomeModel:
@@ -1132,6 +1144,30 @@ class TestLouverModel(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(self.fake_remote.cmd_setLouvers.calls), 1)
         self.assertEqual(self.model.louver_observer_command[b1], 0.0)
+
+    async def test_adjust_louvers_does_not_reopen_after_close_louvers(self) -> None:
+        """EAS leaves louvers shut after call to `closeLouvers`"""
+        sun_az = 73.0
+        f1 = find_louver("F1").index
+        b1 = find_louver("B1").index
+
+        # The observer opens F1 and B1; EAS caps the sun-facing F1 at 50.
+        self.model.dome_azimuth = (sun_az + 180.0) % 360.0
+        command = [-1.0] * 34
+        command[f1] = 80.0
+        command[b1] = 90.0
+        self.declare_observer_command(command)
+        self.fake_remote.evt_summaryState.set_state(salobj.State.ENABLED)
+        await self.model.adjust_louvers(sun_az)
+        await spin_until(lambda: bool(self.fake_remote.cmd_setLouvers.calls))
+
+        # The observer issues closeLouvers. EAS must send nothing.
+        await self.fake_remote.cmd_closeLouvers.start()
+        await self.model.adjust_louvers(sun_az)
+        await asyncio.sleep(STD_SLEEP)
+
+        self.assertEqual(len(self.fake_remote.cmd_setLouvers.calls), 1)
+        self.assertEqual(self.model.louver_observer_command, [0.0] * 34)
 
     async def test_adjust_louvers_dome_opposite_sun_exposes_f1(self) -> None:
         """Geometric sanity check: when the slit points opposite the sun,

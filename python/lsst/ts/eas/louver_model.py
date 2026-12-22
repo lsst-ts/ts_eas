@@ -749,6 +749,12 @@ additionalProperties: false
             for index, (commanded, eas_value) in enumerate(
                 zip(louvers_telemetry.positionCommanded[: len(LouverTable)], expected)
             )
+            # eas_value is the command EAS expects MTDome to report for this
+            # louver: EAS's own last command, or the observer's last command
+            # EAS adopted. A reported DO_NOT_MOVE means the louver has never
+            # been commanded, so there is no observer command. An eas_value of
+            # DO_NOT_MOVE means EAS expects no command, so any real reported
+            # command (even 0 after closeLouvers) is new.
             if commanded != DO_NOT_MOVE
             and (eas_value == DO_NOT_MOVE or abs(commanded - eas_value) > LOUVER_POSITION_TOLERANCE)
         }
