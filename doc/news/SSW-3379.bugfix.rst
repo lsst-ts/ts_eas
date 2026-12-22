@@ -1,0 +1,1 @@
+Fixed EAS reopening louvers after the observer closes them.
